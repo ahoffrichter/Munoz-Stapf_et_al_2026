@@ -1,0 +1,23 @@
+# R
+.Rhistory
+.RData
+.Rproj.user/
+*.Rproj
+
+# Rmarkdown
+*.knit.md
+*_files/
+*_cache/
+
+# OS
+.DS_Store
+Thumbs.db
+
+# IDE
+.vscode/
+.idea/
+
+# Large files (adjust as needed)
+*.pdf
+*.png
+*.jpg

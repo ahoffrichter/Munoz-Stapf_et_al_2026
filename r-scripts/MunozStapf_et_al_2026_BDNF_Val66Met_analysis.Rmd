@@ -1,0 +1,507 @@
+---
+title: "R analysis for bulkRNAseq data in Figure 3"
+author: "Anne Hoffrichter"
+date: "2026/04/15"
+output: 
+  bookdown::html_document2:
+    code_folding: hide
+    fig_caption: true
+    toc: yes
+    toc_depth: 4
+    toc_float:
+      collapsed: yes
+link-citations: true
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, tidy.opts = list(width.cutoff = 80), tidy = TRUE, fig.asp = 1, fig.width = 12, warning = FALSE)
+```
+
+__Load libraries__
+```{r loadLibraries, message=FALSE, warning=FALSE}
+library(tidyverse)
+library(DESeq2)
+library(openxlsx)
+library(gridExtra)
+library(clusterProfiler)
+library(reshape2)
+library(patchwork)
+library(AnnotationDbi)
+library(org.Hs.eg.db)
+library(GO.db)
+library(here)
+set.seed(42)
+```
+
+```{r}
+here::i_am("r-scripts/MunozStapf_et_al_2026_BDNF_Val66Met_analysis.Rmd")
+```
+
+# Functions
+
+```{r my_zscale} 
+my_zscale <- function(x) {
+  M <- rowMeans(x, na.rm = TRUE)
+  nsamples <- ncol(x)
+  DF <- nsamples - 1L
+  IsNA <- is.na(x)
+  if (any(IsNA)) {
+    mode(IsNA) <- "integer"
+    DF <- DF - rowSums(IsNA)
+    DF[DF == 0L] <- 1L
+  }
+  x <- x - M
+  V <- rowSums(x^2L, na.rm = TRUE) / DF
+  x <- x / sqrt(V + 0.01)
+  out <- melt(x)
+  out
+}
+```
+
+```{r my_heatmap}
+my_heatmap <- function(dds, genes, samples = colnames(dds)) {
+  ncounts1 <- dds[dds@rowRanges@elementMetadata@listData[["gene_symbol"]] %in% genes]
+  ncounts <- counts(ncounts1, normalize = TRUE)
+  rownames(ncounts) <- ncounts1@rowRanges@elementMetadata@listData[["gene_symbol"]]
+  ncounts <- ncounts[, samples]
+  ncounts <- ncounts[match(genes, rownames(ncounts)), ]
+  zcounts <- my_zscale(ncounts)
+  lims <- c(min(zcounts$value), max(zcounts$value)) |>
+    abs() |>
+    max()
+  p <- ggplot(data = zcounts, aes(x = Var2, y = Var1, fill = value)) +
+    geom_tile() +
+    scale_fill_viridis_c(
+      option = "viridis",
+      limits = c(-lims, lims),
+      breaks = c(-2, -1, 0, 1, 2)
+    ) +
+    scale_y_discrete(limits = rev(levels(zcounts$Var1))) +
+    guides(x = guide_axis(angle = 90)) +
+    labs(fill = "Z-Score", x = "", y = "") +
+    theme_minimal(base_size = 20)
+}
+```
+
+```{r GO_genes_fun}
+GO_genes_fun <- function(GO_term) {
+  go_id <- GOID(GOTERM[Term(GOTERM) == GO_term])
+  allegs <- get(go_id, org.Hs.egGO2ALLEGS)
+  genes <- unlist(mget(allegs, org.Hs.egSYMBOL))
+  genes <- unique(genes)
+  genes
+}
+```
+
+```{r create_go_figure_function, message=FALSE, warning=FALSE}
+# Helper function to create GO enrichment figures
+create_go_figure <- function(go_bp, go_mf, go_cc, go_ids, title_text) {
+  # Filter each ontology by GO IDs
+  filtered_bp <- go_bp |> filter(ID %in% go_ids)
+  filtered_mf <- go_mf |> filter(ID %in% go_ids)
+  filtered_cc <- go_cc |> filter(ID %in% go_ids)
+
+  # Combine appropriate ontologies based on figure type
+  go_combined <- switch(title_text,
+    "Signaling pathways" = rbind(filtered_bp, filtered_mf),
+    "Neurite outgrowth" = rbind(filtered_bp, filtered_cc),
+    "Neuronal function" = filtered_bp,
+    "Cell death" = filtered_bp
+  )
+
+  # Extract genes for selected GO terms
+  go_genes <- map(go_combined$Description, GO_genes_fun) |>
+    setNames(go_combined$Description) |>
+    reshape2::melt(value.name = "gene_symbol") |>
+    as_tibble() |>
+    rename(Description = L1) |>
+    merge(go_combined[, c("Description", "ID")], by = "Description")
+
+  # Merge with DESeq2 results
+  go_res <- merge(go_genes, res |> as.data.frame(), by = "gene_symbol") |>
+    as_tibble() |>
+    mutate(
+      up_down = if_else(log2FoldChange < 0, "downregulated", "upregulated"),
+      significance = if_else(padj <= 0.05, "1", "0.5")
+    )
+
+  # Calculate vertical line positions (between each GO ID)
+  n_ids <- n_distinct(go_res$ID)
+  vline_positions <- seq(1.5, n_ids - 0.5, by = 1)
+
+  # Plot 1: Log2 fold change by GO term
+  p_lfc <- ggplot(go_res, aes(ID, log2FoldChange, color = up_down, alpha = significance)) +
+    geom_vline(xintercept = vline_positions) +
+    geom_hline(yintercept = 0, linetype = "dashed") +
+    geom_jitter(width = 0.2, height = 0) +
+    theme_classic() +
+    theme(
+      axis.text.x = element_blank(),
+      axis.title.x = element_blank(),
+      legend.title = element_blank(),
+      axis.ticks.x = element_blank(),
+      axis.title.y = element_text(size = 18),
+      axis.text.y = element_text(size = 18, color = "black")
+    ) +
+    guides(alpha = "none")
+
+  # Plot 2: Fold enrichment bar chart
+  p_enrich <- go_combined |>
+    ggplot(aes(ID, FoldEnrichment, fill = p.adjust)) +
+    geom_bar(stat = "identity") +
+    theme_classic() +
+    scale_fill_viridis_c(
+      name = "p.adjust",
+      trans = "log",
+      labels = function(x) sprintf("%.0e", x),
+      limits = c(5e-11, 5e-02),
+      breaks = c(1e-08, 1e-06, 1e-04, 1e-02)
+    ) +
+    theme(
+      axis.text.x = element_text(angle = 90, vjust = 0.5, hjust = 1),
+      axis.title.x = element_blank(),
+      axis.text = element_text(size = 18, color = "black"),
+      axis.title.y = element_text(size = 18),
+      legend.title = element_text(size = 18)
+    )
+
+  # Table of GO terms
+  go_table_data <- go_combined |>
+    mutate(Description = str_wrap(Description, width = 40)) |>
+    arrange(ID) |>
+    dplyr::select(ID, Description)
+
+  p_table <- gridExtra::tableGrob(
+    go_table_data,
+    rows = NULL,
+    theme = gridExtra::ttheme_default(base_size = 18)
+  )
+
+  # Combine all elements
+  wrap_elements(p_lfc + p_table + p_enrich + guide_area() +
+    plot_layout(guides = "collect", heights = c(2, 1), widths = c(2, 3)) &
+    guides(colour = guide_legend(override.aes = list(size = 4))) &
+    theme(
+      legend.position = "bottom",
+      legend.direction = "vertical",
+      legend.text = element_text(size = 18),
+      legend.key.size = unit(22, "pt"),
+      legend.box.margin = margin(t = 1, unit = "in")
+    )) +
+    plot_annotation(
+      title = title_text,
+      theme = theme(plot.title = element_text(size = 20, hjust = 0.2))
+    )
+}
+```
+
+
+__Load data__
+```{r loadData}
+tbl <- list.files(path = here("raw_data", "IlseID28264", "featureCounts"), pattern = "*.tsv", full.names = TRUE)
+l <- list()
+for (i in seq_along(tbl)) {
+  l[[i]] <- read.table(tbl[i], header = TRUE, comment.char = "")
+  l[[i]] <- l[[i]][, c(4, 9)]
+}
+counts <- Reduce(function(x, y) merge(x, y, by = "gene_id", sort = F), l)
+colnames(counts) <- c("gene_id", "Val_28_1_b3", "Val_28_1_b4", "Val_28_1_b6", "Met_28_17_b3", "Met_28_17_b4", "Met_28_17_b5")
+
+rownames(counts) <- counts$gene_id
+counts <- counts |> dplyr::select(!"gene_id")
+tname <- read.table(tbl[1], header = TRUE, comment.char = "")
+gene_symbol <- tname[, 7]
+```
+
+```{r}
+sample_info <- read.xlsx(here("raw_data", "IlseID28264", "EM_BulkSeq_Metadata.xlsx"))
+rownames(sample_info) <- names(counts)
+```
+
+```{r}
+rm(l, tbl, i, tname)
+counts1 <- counts
+sample_info1 <- sample_info
+```
+
+```{r}
+tbl <- list.files(path = here("raw_data", "IlseID23970", "featureCounts"), pattern = "*.tsv", full.names = TRUE)
+l <- list()
+for (i in c(1:length(tbl))) {
+  l[[i]] <- read.table(tbl[i], header = TRUE, comment.char = "")
+  l[[i]] <- l[[i]][, c(4, 9)]
+}
+counts <- Reduce(function(x, y) merge(x, y, by = "gene_id", sort = F), l)
+colnames(counts) <- c("gene_id", "run1_28_1_b1", "run1_28_1_b2", "run1_28_17_b1", "run1_28_17_b2")
+
+rownames(counts) <- counts$gene_id
+counts <- counts[, -1]
+```
+
+```{r}
+sample_info <- read.xlsx(here("raw_data", "IlseID23970", "EM_BulkSeq_Metadata_run1.xlsx"))
+rownames(sample_info) <- names(counts)
+```
+
+```{r}
+rm(l, tbl, i)
+counts <- cbind(counts, counts1)
+sample_info1 <- sample_info1[, -2]
+sample_info <- rbind(sample_info, sample_info1)
+```
+
+
+# Analysis
+
+```{r}
+# creating the DESeqDataSet
+sample_info$Batch <- as.factor(sample_info$Batch)
+DESeq.ds <- DESeqDataSetFromMatrix(countData = counts, colData = sample_info, design = ~ Batch + Condition_simple)
+featureData <- data.frame(gene_symbol = gene_symbol)
+mcols(DESeq.ds) <- DataFrame(mcols(DESeq.ds), featureData)
+```
+
+```{r}
+names(gene_symbol) <- rownames(counts)
+```
+
+Removing genes without any counts.
+
+```{r}
+# removing genes without any counts
+ds <- DESeq.ds[rowSums(counts(DESeq.ds)) > 0, ]
+```
+
+```{r}
+dds <- DESeq(ds)
+res <- results(dds, contrast = c("Condition_simple", "met", "val"), alpha = 0.05)
+res$gene_symbol <- mcols(dds)$gene_symbol
+```
+
+# Figures
+## Heatmaps
+### C - Outgrowth
+
+
+```{r}
+samples <- colnames(dds)
+samples <- samples[c(1:2, 5:7, 3:4, 8:10)]
+```
+
+```{r}
+genes <- c("SEMA3C", "SEMA3A", "SEMA5B", "EPHA2", "EPHB4", "EPHB3")
+```
+
+```{r, fig.asp=0.425}
+FigC <- my_heatmap(dds, genes, samples) +
+  geom_vline(xintercept = c(5.5), color = "white", size = 2) +
+  theme(
+    axis.text.x = element_blank(),
+    panel.grid.major.x = element_blank(),
+    axis.text.y = element_text(color = "black")
+  ) +
+  annotate("text",
+    x = c(3, 8), y = -0.1,
+    label = c("Val/Val 1", expression(paste("Met/Met"^"Iso", " 1"))),
+    size = 20 / .pt
+  ) +
+  expand_limits(y = -1)
+```
+
+### E - Synaptic
+
+
+```{r}
+genes <- c("GRIN3A", "GRIN1", "GRIA2", "GRIN3B", "GRIN2B", "DLG2", "DLG5", "PCLO", "SHANK2", "SV2C")
+```
+
+```{r, fig.asp=0.475}
+FigE <- my_heatmap(dds, genes, samples) +
+  geom_vline(xintercept = c(5.5), color = "white", size = 2) +
+  theme(
+    axis.text.x = element_blank(), panel.grid.major.x = element_blank(),
+    axis.text.y = element_text(color = "black")
+  ) +
+  annotate("text", x = c(3, 8), y = -0.1, label = c("Val/Val 1", expression(paste("Met/Met"^"Iso", " 1"))), size = 20 / .pt) +
+  expand_limits(y = -1)
+```
+
+
+## GO analysis
+### Significant genes
+
+```{r}
+ens.str <- as.character(res$gene_symbol)
+res$ENTREZ <- mapIds(org.Hs.eg.db,
+  keys = ens.str, column = "ENTREZID",
+  keytype = "SYMBOL", multiVals = "first"
+)
+
+df <- as.data.frame(res)
+
+df <- filter(df, padj < 0.05 & !is.na(padj))
+
+sigGenes <- df$ENTREZ
+sigGenes <- na.exclude(sigGenes)
+```
+
+```{r}
+df |>
+  relocate(gene_symbol) |>
+  DT::datatable(
+    extensions = "Buttons",
+    options = list(
+      dom = "Blfrtip",
+      buttons = c("csv", "excel"),
+      lengthMenu = list(c(10, 25, 50, -1), c(10, 25, 50, "All"))
+    ),
+    width = "300px",
+    filter = list(position = "top", clear = FALSE)
+  )
+```
+
+### MF
+
+Significantly enriched pathways (p.adjust <= 0.05):
+
+```{r, fig.asp=1}
+kk <- enrichGO(gene = sigGenes, ont = "MF", OrgDb = "org.Hs.eg.db")
+GO <- as.data.frame(kk@result)
+
+GO |>
+  filter(p.adjust <= 0.05) |>
+  DT::datatable(
+    extensions = "Buttons",
+    options = list(
+      dom = "Blfrtip",
+      buttons = c("csv", "excel"),
+      lengthMenu = list(c(10, 25, 50, -1), c(10, 25, 50, "All"))
+    ),
+    width = "300px",
+    filter = list(position = "top", clear = FALSE)
+  )
+```
+
+```{r}
+GO_MF <- GO
+```
+
+### BP
+
+Significantly enriched pathways (p.adjust <= 0.05):
+
+```{r, fig.asp=1}
+kk <- enrichGO(gene = sigGenes, ont = "BP", OrgDb = "org.Hs.eg.db")
+GO <- as.data.frame(kk@result)
+
+GO |>
+  filter(p.adjust <= 0.05) |>
+  DT::datatable(
+    extensions = "Buttons",
+    options = list(
+      dom = "Blfrtip",
+      buttons = c("csv", "excel"),
+      lengthMenu = list(c(10, 25, 50, -1), c(10, 25, 50, "All"))
+    ),
+    width = "300px",
+    filter = list(position = "top", clear = FALSE)
+  )
+```
+
+```{r}
+GO_BP <- GO
+```
+
+### CC
+
+Significantly enriched pathways (p.adjust <= 0.05):
+
+```{r, fig.asp=1}
+kk <- enrichGO(gene = sigGenes, ont = "CC", OrgDb = "org.Hs.eg.db")
+GO <- as.data.frame(kk@result)
+
+GO |>
+  filter(p.adjust <= 0.05) |>
+  DT::datatable(
+    extensions = "Buttons",
+    options = list(
+      dom = "Blfrtip",
+      buttons = c("csv", "excel"),
+      lengthMenu = list(c(10, 25, 50, -1), c(10, 25, 50, "All"))
+    ),
+    width = "300px",
+    filter = list(position = "top", clear = FALSE)
+  )
+```
+
+```{r}
+GO_CC <- GO
+```
+
+## GO plots
+### A - Signaling pathways
+
+```{r fig_A, fig.asp=0.6}
+FigA <- create_go_figure(
+  go_bp = GO_BP,
+  go_mf = GO_MF,
+  go_cc = GO_CC,
+  go_ids = c("GO:0043122", "GO:0043410", "GO:0090092", "GO:0046579", "GO:0006816", "GO:0070371"),
+  title_text = "Signaling pathways"
+)
+```
+
+### B - Neurite outgrowth
+
+```{r fig_B, fig.asp=0.6}
+FigB <- create_go_figure(
+  go_bp = GO_BP,
+  go_mf = GO_MF,
+  go_cc = GO_CC,
+  go_ids = c("GO:0001764", "GO:0007409", "GO:0031102", "GO:0044306", "GO:0097485", "GO:0030036"),
+  title_text = "Neurite outgrowth"
+)
+```
+
+### D - Neuronal function
+
+```{r fig_C, fig.asp=0.6}
+FigD <- create_go_figure(
+  go_bp = GO_BP,
+  go_mf = GO_MF,
+  go_cc = GO_CC,
+  go_ids = c("GO:0050808", "GO:0099177"),
+  title_text = "Neuronal function"
+)
+```
+
+### F - Cell death
+
+```{r fig_D, fig.asp=0.5}
+FigF <- create_go_figure(
+  go_bp = GO_BP,
+  go_mf = GO_MF,
+  go_cc = GO_CC,
+  go_ids = c("GO:1902742", "GO:1902041", "GO:0051402"),
+  title_text = "Cell death"
+)
+```
+
+
+## Composite
+
+```{r, fig.asp=0.9, fig.width=24}
+patchwork <- (wrap_elements(FigA) | wrap_elements(FigB)) / (wrap_elements(FigC) | wrap_elements(FigD)) / (wrap_elements(FigE) | wrap_elements(FigF))
+patchwork
+```
+
+```{r, fig.asp=0.9, fig.width=24, dev="pdf"}
+patchwork
+```
+
+
+
+```{r}
+sessionInfo()
+```
+
