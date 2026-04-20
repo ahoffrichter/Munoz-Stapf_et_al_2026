@@ -1,6 +1,6 @@
-# Munoz et al. 2026 — Bulk RNA-seq Analysis
+# Muñoz-Stapf et al. 2026 — Bulk RNA-seq Analysis
 
-This repository contains the R analysis script used to generate the figures in Munoz et al. 2026.
+This repository contains the R analysis script used to generate the figures in Muñoz-Stapf et al. 2026.
 
 ## Original analysis environment
 
