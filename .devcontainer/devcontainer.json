@@ -1,0 +1,19 @@
+{
+  "name": "Bioconductor 3.19 (R 4.4)",
+  "image": "bioconductor/bioconductor_docker:RELEASE_3_19",
+  "customizations": {
+    "vscode": {
+      "extensions": [
+        "posit.positron-r",
+        "reditorsupport.r"
+      ],
+      "settings": {
+        "r.rterm.linux": "/usr/local/bin/R"
+      }
+    }
+  },
+  "postCreateCommand": "R -e 'renv::restore()'",
+  "mounts": [
+    "source=${localWorkspaceFolder},target=/workspaces/${localWorkspaceFolderBasename},type=bind"
+  ]
+}
